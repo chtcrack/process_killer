@@ -1008,16 +1008,17 @@ impl ProcessKillerApp {
         let h_snapshot = unsafe {
             CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         };
+        
         if h_snapshot == INVALID_HANDLE_VALUE {
             return false;
         }
-
+        
         // 设置PROCESSENTRY32结构体的大小
         let mut pe: PROCESSENTRY32W = unsafe {
             std::mem::zeroed()
         };
         pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
-
+        
         // 枚举第一个进程
         let mut result = false;
         if unsafe { Process32FirstW(h_snapshot, &mut pe) } == TRUE {
@@ -1030,14 +1031,17 @@ impl ProcessKillerApp {
 
                 let current_name = current_process_name.to_string_lossy();
                 if current_name == process_name {
-                    // 打开进程
-                    let h_process =
-                        unsafe { OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID) };
+                    // 检查是否应该终止该进程
+                    if self.should_kill_process(pe.th32ProcessID as u32) {
+                        // 打开进程
+                        let h_process =
+                            unsafe { OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID) };
 
-                    if h_process != null_mut() {
-                        // 终止进程
-                        result = unsafe { TerminateProcess(h_process, 0) } == TRUE;
-                        unsafe { CloseHandle(h_process) };
+                        if h_process != null_mut() {
+                            // 终止进程
+                            result = unsafe { TerminateProcess(h_process, 0) } == TRUE;
+                            unsafe { CloseHandle(h_process) };
+                        }
                     }
                 }
 
@@ -1061,16 +1065,17 @@ impl ProcessKillerApp {
         let h_snapshot = unsafe {
             CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         };
+        
         if h_snapshot == INVALID_HANDLE_VALUE {
             return false;
         }
-
+        
         // 设置PROCESSENTRY32结构体的大小
         let mut pe: PROCESSENTRY32W = unsafe {
             std::mem::zeroed()
         };
         pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
-
+        
         // 枚举第一个进程
         let mut result = false;
         if unsafe { Process32FirstW(h_snapshot, &mut pe) } == TRUE {
@@ -1086,17 +1091,20 @@ impl ProcessKillerApp {
                     .to_lowercase()
                     .contains(&partial_name.to_lowercase())
                 {
-                    // 打开进程
-                    let h_process = unsafe {
-                        OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID)
-                    };
+                    // 检查是否应该终止该进程
+                    if self.should_kill_process(pe.th32ProcessID as u32) {
+                        // 打开进程
+                        let h_process = unsafe {
+                            OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID)
+                        };
 
-                    if h_process != null_mut() {
-                        // 终止进程
-                        if unsafe { TerminateProcess(h_process, 0) } == TRUE {
-                            result = true;
+                        if h_process != null_mut() {
+                            // 终止进程
+                            if unsafe { TerminateProcess(h_process, 0) } == TRUE {
+                                result = true;
+                            }
+                            unsafe { CloseHandle(h_process) };
                         }
-                        unsafe { CloseHandle(h_process) };
                     }
                 }
 
@@ -1159,25 +1167,7 @@ impl ProcessKillerApp {
         windows.into_iter().filter(|w: &ProcessWindowInfo| w.pid == pid).collect()
     }
     
-    // 检查进程的窗口是否有效
-    fn is_process_window_valid(&self, pid: u32) -> bool {
-        let windows = self.get_process_windows(pid);
-        
-        // 如果没有窗口，返回false
-        if windows.is_empty() {
-            return false;
-        }
-        
-        // 检查是否有任何有效的窗口
-        for window in windows {
-            // 窗口大小大于10像素且可见则认为有效
-            if window.width > 10 && window.height > 10 && window.visible {
-                return true;
-            }
-        }
-        
-        false
-    }
+  
     
     // 根据PID终止进程
     fn kill_process_by_pid(&self, pid: u32) -> bool {
@@ -1199,6 +1189,102 @@ impl ProcessKillerApp {
         }
         
         result
+    }
+    
+    // 根据PID获取父进程PID
+    fn get_parent_process_id(&self, pid: u32) -> Option<u32> {
+        // 创建进程快照
+        let h_snapshot = unsafe {
+            CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        };
+        
+        if h_snapshot == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        
+        // 设置PROCESSENTRY32结构体大小
+        let mut pe: PROCESSENTRY32W = unsafe {
+            std::mem::zeroed()
+        };
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
+        
+        // 遍历进程列表查找父进程
+        if unsafe { Process32FirstW(h_snapshot, &mut pe) } == TRUE {
+            loop {
+                if pe.th32ProcessID == pid {
+                    // 找到目标进程，返回其父进程PID
+                    let parent_pid = pe.th32ParentProcessID as u32;
+                    unsafe {
+                        CloseHandle(h_snapshot);
+                    }
+                    return Some(parent_pid);
+                }
+                
+                // 枚举下一个进程
+                if unsafe { Process32NextW(h_snapshot, &mut pe) } != TRUE {
+                    break;
+                }
+            }
+        }
+        
+        // 关闭快照句柄
+        unsafe {
+            CloseHandle(h_snapshot);
+        }
+        
+        None
+    }
+    
+    // 检查进程是否有可见窗口
+    fn has_visible_window(&self, pid: u32) -> bool {
+        let windows = self.get_process_windows(pid);
+        
+        // 检查是否有任何可见窗口
+        for window in windows {
+            if window.width > 10 && window.height > 10 && window.visible {
+                return true;
+            }
+        }
+        
+        false
+    }
+    
+    // 递归检查所有祖先进程是否有可见窗口
+    fn any_ancestor_has_visible_window(&self, pid: u32) -> bool {
+        // 获取父进程PID
+        if let Some(parent_pid) = self.get_parent_process_id(pid) {
+            // 如果父进程PID为0，说明已经到达根进程，结束递归
+            if parent_pid == 0 {
+                return false;
+            }
+            
+            // 检查父进程是否有可见窗口
+            if self.has_visible_window(parent_pid) {
+                return true;
+            }
+            
+            // 递归检查祖父进程
+            return self.any_ancestor_has_visible_window(parent_pid);
+        }
+        
+        // 没有父进程，返回false
+        false
+    }
+    
+    // 判断是否应该终止进程
+    fn should_kill_process(&self, pid: u32) -> bool {
+        // 1. 检查目标进程是否有可见窗口
+        if self.has_visible_window(pid) {
+            return false;
+        }
+        
+        // 2. 递归检查所有祖先进程是否有可见窗口
+        if self.any_ancestor_has_visible_window(pid) {
+            return false;
+        }
+        
+        // 3. 目标进程和所有祖先进程都没有可见窗口，允许终止
+        true
     }
     
     // 封装时间格式化功能，返回当前时间的字符串表示
@@ -1316,40 +1402,57 @@ impl ProcessKillerApp {
                 continue;
             }
             
-            // 检查是否有任何一个实例有有效窗口
-            let mut has_valid_window = false;
+            // 检查哪些实例应该被终止
+            let mut should_terminate_instances = Vec::new();
             for process in &matching_processes {
-                if self.is_process_window_valid(process.pid) {
-                    has_valid_window = true;
-                    break;
+                if self.should_kill_process(process.pid) {
+                    should_terminate_instances.push(process.pid);
                 }
             }
             
-            if has_valid_window {
-                // 有实例有有效窗口，不终止任何实例
-                log_content.push(format!("进程 {} 存在有效窗口实例，跳过终止\n", process_name));
+            if should_terminate_instances.is_empty() {
+                // 没有实例需要终止
+                log_content.push(format!("进程 {} 没有需要终止的实例，跳过终止\n", process_name));
             } else {
-                // 所有实例都没有有效窗口，终止所有实例
-                log_content.push(format!("进程 {} 所有实例均无效，正在终止所有实例...\n", process_name));
+                // 有实例需要终止
+                log_content.push(format!("进程 {} 有 {} 个实例需要终止，正在执行...\n", process_name, should_terminate_instances.len()));
                 
-                for process in &matching_processes {
-                    log_content.push(format!("正在终止进程 {} (PID: {})...", process.name, process.pid));
+                for pid in should_terminate_instances {
+                    log_content.push(format!("正在终止进程 {} (PID: {})...", process_name, pid));
                     
-                    if self.kill_process_by_pid(process.pid) {
-                        log_content.push(format!("成功终止进程 {} (PID: {})\n", process.name, process.pid));
+                    if self.kill_process_by_pid(pid) {
+                        log_content.push(format!("成功终止进程 {} (PID: {})\n", process_name, pid));
                     } else {
-                        log_content.push(format!("终止进程 {} (PID: {}) 失败\n", process.name, process.pid));
+                        log_content.push(format!("终止进程 {} (PID: {}) 失败\n", process_name, pid));
                     }
                 }
             }
         }
         
-        // 写入日志
+        // 检查日志文件大小，超过1MB则清理
+        let log_path = "auto_detect_log.txt";
+        let max_size = 1024 * 1024; // 1MB
+        
+        // 检查文件大小并在需要时清理
+        if let Ok(metadata) = std::fs::metadata(log_path) {
+            if metadata.len() > max_size {
+                // 截断文件
+                if let Ok(mut file) = OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(log_path) {
+                    // 写入清理标记
+                    writeln!(file, "日志已清理 - {}", Self::format_current_time()).ok();
+                }
+            }
+        }
+        
+        // 写入新日志
         if let Ok(mut file) = OpenOptions::new()
             .write(true)
             .append(true)
             .create(true)
-            .open("auto_detect_log.txt")
+            .open(log_path)
         {
             for line in log_content {
                 writeln!(file, "{}", line).ok();

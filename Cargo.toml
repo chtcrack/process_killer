@@ -1,6 +1,6 @@
 [package]
 name = "process_killer"
-version = "1.0.0"
+version = "v1.0.2"
 authors = ["chtcrack"]
 edition = "2024"
 

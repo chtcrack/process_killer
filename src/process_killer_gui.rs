@@ -19,6 +19,7 @@ use winapi::shared::{
     windef::{HWND, RECT},
 };
 use winapi::um::libloaderapi::GetModuleFileNameW;
+use winapi::um::sysinfoapi::GetComputerNameExW;
 use winapi::um::psapi::{
     GetProcessMemoryInfo,
     PROCESS_MEMORY_COUNTERS,
@@ -82,7 +83,7 @@ fn is_running_as_admin() -> bool {
             FALSE, 4, // System进程的PID通常为4
         );
 
-        if h_process != null_mut() {
+        if !h_process.is_null() {
             CloseHandle(h_process);
             return true;
         }
@@ -98,26 +99,20 @@ fn elevate_to_admin() {
 
     if path_len > 0 {
         // 设置"runas"动词以请求管理员权限
-        match WideCString::from_str("runas") {
-            Ok(runas) => {
-                // 设置命令行参数，标记这是提升权限后的实例
-                match WideCString::from_str("--elevated") {
-                    Ok(elevated_param) => {
-                        unsafe {
-                            ShellExecuteW(
-                                null_mut() as HWND,
-                                runas.as_ptr(),
-                                module_path.as_ptr(),
-                                elevated_param.as_ptr(),
-                                null() as *const u16,
-                                1, // SW_NORMAL
-                            );
-                        }
-                    }
-                    Err(_) => return,
+        if let Ok(runas) = WideCString::from_str("runas") {
+            // 设置命令行参数，标记这是提升权限后的实例
+            if let Ok(elevated_param) = WideCString::from_str("--elevated") {
+                unsafe {
+                    ShellExecuteW(
+                        null_mut() as HWND,
+                        runas.as_ptr(),
+                        module_path.as_ptr(),
+                        elevated_param.as_ptr(),
+                        null(),
+                        1, // SW_NORMAL
+                    );
                 }
             }
-            Err(_) => return,
         }
     }
 }
@@ -236,6 +231,33 @@ impl ProcessKillerApp {
         app
     }
     
+    // 获取当前计算机名称
+    fn get_computer_name() -> String {
+        use winapi::um::sysinfoapi::COMPUTER_NAME_FORMAT;
+        
+        unsafe {
+            const MAX_COMPUTERNAME_LENGTH: usize = 15;
+            let mut buffer: [u16; MAX_COMPUTERNAME_LENGTH + 1] = [0; MAX_COMPUTERNAME_LENGTH + 1];
+            let mut size = buffer.len() as DWORD;
+            
+            // 使用GetComputerNameExW函数，参数0表示获取NetBIOS名称
+            if GetComputerNameExW(0 as COMPUTER_NAME_FORMAT, buffer.as_mut_ptr(), &mut size as *mut DWORD) == TRUE {
+                // 计算实际计算机名称的长度
+                let len = (0..MAX_COMPUTERNAME_LENGTH + 1)
+                    .take_while(|&i| buffer[i] != 0)
+                    .count();
+                
+                // 将宽字符串转换为String
+                WideString::from_ptr(buffer.as_ptr(), len)
+                    .to_string_lossy()
+                    .to_string()
+            } else {
+                // 如果获取失败，返回默认名称
+                "unknown_computer".to_string()
+            }
+        }
+    }
+    
     // 更新系统进程列表
     fn update_system_processes(&mut self) {
         self.system_processes = self.get_system_processes();
@@ -306,7 +328,7 @@ impl ProcessKillerApp {
                 pid,
             );
             
-            if h_process == null_mut() {
+            if h_process.is_null() {
                 return 0;
             }
             
@@ -337,8 +359,11 @@ impl ProcessKillerApp {
     fn get_window_handle(&self) -> HWND {
         unsafe {
             // 查找窗口，使用窗口标题
-            let window_title = WideCString::from_str("进程清理工具 - GUI版").unwrap();
-            FindWindowW(null_mut(), window_title.as_ptr())
+            if let Ok(window_title) = WideCString::from_str("进程清理工具 - GUI版") {
+                FindWindowW(null_mut(), window_title.as_ptr())
+            } else {
+                null_mut()
+            }
         }
     }
     
@@ -346,7 +371,7 @@ impl ProcessKillerApp {
     fn show_window(&self) {
         unsafe {
             let hwnd = self.get_window_handle();
-            if hwnd != null_mut() {
+            if !hwnd.is_null() {
                 ShowWindow(hwnd, SW_SHOW);
             }
         }
@@ -356,7 +381,7 @@ impl ProcessKillerApp {
     fn hide_window(&self) {
         unsafe {
             let hwnd = self.get_window_handle();
-            if hwnd != null_mut() {
+            if !hwnd.is_null() {
                 ShowWindow(hwnd, SW_HIDE);
             }
         }
@@ -418,7 +443,10 @@ fn update(app: &mut ProcessKillerApp, message: Message) {
         }
         Message::AddSystemProcess(index) => {
             // 先获取进程名称，避免借用冲突
-            let process_info = app.system_processes.get(index).map(|p| (p.name.clone(), p.name.clone()));
+            let process_info = app.system_processes.get(index).map(|p| {
+                let name = p.name.clone();
+                (name.clone(), name)
+            });
             
             if let Some((full_name, process_name)) = process_info {
                 // 保留完整的进程名（包括.exe后缀）
@@ -440,7 +468,7 @@ fn update(app: &mut ProcessKillerApp, message: Message) {
                 
                 if !already_exists {
                     app.processes.push(ProcessConfig {
-                        name: process_name.clone(),
+                        name: process_name,
                         auto_detect: false,
                     });
                     app.save_config_file();
@@ -701,59 +729,58 @@ fn tray_thread() {
             // 托盘消息
             TRAY_MESSAGE => {
                 // 处理托盘图标消息
-                match lparam as UINT {
-                    // 右键点击
-                    0x0205 => { // WM_RBUTTONUP
-                        // 创建菜单
-                        let menu = unsafe { CreatePopupMenu() };
-                        
-                        // 添加菜单项
-                        let show_text = WideCString::from_str("显示").unwrap();
+                if lparam as UINT == 0x0205 { // WM_RBUTTONUP
+                    // 创建菜单
+                    let menu = unsafe { CreatePopupMenu() };
+                    
+                    // 添加菜单项
+                    if let Ok(show_text) = WideCString::from_str("显示") {
                         unsafe { AppendMenuW(menu, MF_STRING, 1 as UINT_PTR, show_text.as_ptr()) };
-                        
-                        let exit_text = WideCString::from_str("退出").unwrap();
+                    }
+                    
+                    if let Ok(exit_text) = WideCString::from_str("退出") {
                         unsafe { AppendMenuW(menu, MF_STRING, 2 as UINT_PTR, exit_text.as_ptr()) };
-                        
-                        // 获取鼠标位置
-                        let mut point = unsafe { std::mem::zeroed::<POINT>() };
-                        unsafe { GetCursorPos(&mut point) };
-                        
-                        // 显示菜单
-                        unsafe { SetForegroundWindow(hwnd) };
-                        let result = unsafe {
-                            TrackPopupMenu(
-                                menu,
-                                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-                                point.x,
-                                point.y,
-                                0,
-                                hwnd,
-                                null_mut(),
-                            )
-                        };
-                        
-                        // 处理菜单选择
-                        match result {
-                            // 显示窗口
-                            1 => {
-                                // 查找主窗口并显示
-                                let main_window_title = WideCString::from_str("进程清理工具 - GUI版").unwrap();
-                                let main_hwnd = unsafe { FindWindowW(null_mut(), main_window_title.as_ptr()) };
-                                if main_hwnd != null_mut() {
-                                    unsafe { ShowWindow(main_hwnd, SW_SHOW) };
-                                }
-                            },
-                            // 退出应用
-                            2 => {
-                                std::process::exit(0);
-                            },
-                            _ => {},
+                    }
+                    
+                    // 获取鼠标位置
+                    let mut point = unsafe { std::mem::zeroed::<POINT>() };
+                    unsafe { GetCursorPos(&mut point) };
+                    
+                    // 显示菜单
+                    unsafe { SetForegroundWindow(hwnd) };
+                    let result = unsafe {
+                        TrackPopupMenu(
+                            menu,
+                            TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                            point.x,
+                            point.y,
+                            0,
+                            hwnd,
+                            null_mut(),
+                        )
+                    };
+                    
+                    // 处理菜单选择
+                    match result {
+                        // 显示窗口
+                        1 => {
+                            // 查找主窗口并显示
+                        if let Ok(main_window_title) = WideCString::from_str("进程清理工具 - GUI版") {
+                            let main_hwnd = unsafe { FindWindowW(null_mut(), main_window_title.as_ptr()) };
+                            if !main_hwnd.is_null() {
+                                unsafe { ShowWindow(main_hwnd, SW_SHOW) };
+                            }
                         }
-                        
-                        // 销毁菜单
-                        unsafe { DestroyMenu(menu) };
-                    },
-                    _ => {},
+                        },
+                        // 退出应用
+                        2 => {
+                            std::process::exit(0);
+                        },
+                        _ => {},
+                    }
+                    
+                    // 销毁菜单
+                    unsafe { DestroyMenu(menu) };
                 }
             },
             // 其他消息
@@ -767,7 +794,15 @@ fn tray_thread() {
     
     unsafe {
         // 注册窗口类
-        let class_name = WideCString::from_str("ProcessKillerTrayClass").unwrap();
+        let class_name = match WideCString::from_str("ProcessKillerTrayClass") {
+            Ok(name) => name,
+            Err(_) => return,
+        };
+        let window_title = match WideCString::from_str("ProcessKillerTrayWindow") {
+            Ok(title) => title,
+            Err(_) => return,
+        };
+        
         let wnd_class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
@@ -789,7 +824,7 @@ fn tray_thread() {
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
-            WideCString::from_str("ProcessKillerTrayWindow").unwrap().as_ptr(),
+            window_title.as_ptr(),
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -811,12 +846,13 @@ fn tray_thread() {
         nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
         
         // 设置托盘提示文本
-        let tooltip = WideCString::from_str("进程清理工具 - GUI版").unwrap();
-        for (i, &c) in tooltip.as_slice().iter().enumerate() {
-            if i < nid.szTip.len() - 1 {
-                nid.szTip[i] = c;
-            } else {
-                break;
+        if let Ok(tooltip) = WideCString::from_str("进程清理工具 - GUI版") {
+            for (i, &c) in tooltip.as_slice().iter().enumerate() {
+                if i < nid.szTip.len() - 1 {
+                    nid.szTip[i] = c;
+                } else {
+                    break;
+                }
             }
         }
         
@@ -988,18 +1024,19 @@ impl ProcessKillerApp {
         }
 
         // 写入日志
+        let computer_name = Self::get_computer_name();
+        let log_file_name = format!("{}_log.txt", computer_name);
         if let Ok(mut file) = OpenOptions::new()
-            .write(true)
             .append(true)
             .create(true)
-            .open("log.txt")
+            .open(&log_file_name)
         {
             for line in &log_content {
                 writeln!(file, "{}", line).ok();
             }
         }
 
-        self.message = String::from("进程清理完成，详情请查看log.txt");
+        self.message = format!("进程清理完成，详情请查看{}", log_file_name);
     }
 
     // 使用Windows API根据进程名精确终止进程
@@ -1037,7 +1074,7 @@ impl ProcessKillerApp {
                         let h_process =
                             unsafe { OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID) };
 
-                        if h_process != null_mut() {
+                        if !h_process.is_null() {
                             // 终止进程
                             result = unsafe { TerminateProcess(h_process, 0) } == TRUE;
                             unsafe { CloseHandle(h_process) };
@@ -1098,7 +1135,7 @@ impl ProcessKillerApp {
                             OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID)
                         };
 
-                        if h_process != null_mut() {
+                        if !h_process.is_null() {
                             // 终止进程
                             if unsafe { TerminateProcess(h_process, 0) } == TRUE {
                                 result = true;
@@ -1176,7 +1213,7 @@ impl ProcessKillerApp {
             OpenProcess(PROCESS_TERMINATE, FALSE, pid)
         };
         
-        if h_process == null_mut() {
+        if h_process.is_null() {
             return false;
         }
         
@@ -1336,7 +1373,7 @@ impl ProcessKillerApp {
     
     // 判断是否为闰年
     fn is_leap_year(year: u64) -> bool {
-        (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
     }
     
     // 根据年份和天数计算月份和日期
@@ -1389,11 +1426,11 @@ impl ProcessKillerApp {
                 format!("{}.exe", process_base_name)
             };
             
-            // 收集所有匹配的进程实例
+            // 收集所有匹配的进程实例（仅存储PID）
             let mut matching_processes = Vec::new();
             for process in &system_processes {
                 if process.name.to_lowercase() == process_name.to_lowercase() {
-                    matching_processes.push(process.clone());
+                    matching_processes.push(process.pid);
                 }
             }
             
@@ -1404,9 +1441,9 @@ impl ProcessKillerApp {
             
             // 检查哪些实例应该被终止
             let mut should_terminate_instances = Vec::new();
-            for process in &matching_processes {
-                if self.should_kill_process(process.pid) {
-                    should_terminate_instances.push(process.pid);
+            for &pid in &matching_processes {
+                if self.should_kill_process(pid) {
+                    should_terminate_instances.push(pid);
                 }
             }
             
@@ -1430,29 +1467,28 @@ impl ProcessKillerApp {
         }
         
         // 检查日志文件大小，超过1MB则清理
-        let log_path = "auto_detect_log.txt";
+        let computer_name = Self::get_computer_name();
+        let log_file_name = format!("{}_auto_detect_log.txt", computer_name);
         let max_size = 1024 * 1024; // 1MB
         
         // 检查文件大小并在需要时清理
-        if let Ok(metadata) = std::fs::metadata(log_path) {
-            if metadata.len() > max_size {
-                // 截断文件
-                if let Ok(mut file) = OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(log_path) {
-                    // 写入清理标记
-                    writeln!(file, "日志已清理 - {}", Self::format_current_time()).ok();
-                }
+        if let Ok(metadata) = std::fs::metadata(&log_file_name)
+            && metadata.len() > max_size {
+            // 截断文件
+            if let Ok(mut file) = OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&log_file_name) {
+                // 写入清理标记
+                writeln!(file, "日志已清理 - {}", Self::format_current_time()).ok();
             }
         }
         
         // 写入新日志
         if let Ok(mut file) = OpenOptions::new()
-            .write(true)
             .append(true)
             .create(true)
-            .open(log_path)
+            .open(&log_file_name)
         {
             for line in log_content {
                 writeln!(file, "{}", line).ok();

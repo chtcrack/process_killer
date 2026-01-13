@@ -1,5 +1,5 @@
 #![windows_subsystem = "windows"]
-use iced::widget::{button, column, row, text, text_input, scrollable};
+use iced::widget::{button, column, container, row, text, text_input, scrollable};
 use iced::Element;
 use iced::Font;
 use iced::Subscription;
@@ -11,6 +11,7 @@ use std::process::exit;
 use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use sysinfo::{System, ProcessesToUpdate, ProcessRefreshKind, MINIMUM_CPU_UPDATE_INTERVAL};
 // tray_icon 相关导入已注释，因为未使用
 // use tray_icon::{Icon, TrayIconBuilder};
 use widestring::{WideCString, WideString};
@@ -20,11 +21,7 @@ use winapi::shared::{
 };
 use winapi::um::libloaderapi::GetModuleFileNameW;
 use winapi::um::sysinfoapi::GetComputerNameExW;
-use winapi::um::psapi::{
-    GetProcessMemoryInfo,
-    PROCESS_MEMORY_COUNTERS,
-    PROCESS_MEMORY_COUNTERS_EX,
-};
+
 use winapi::um::tlhelp32::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -141,6 +138,7 @@ struct SystemProcess {
     name: String,
     pid: u32,
     memory: u64,
+    cpu_usage: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -195,10 +193,19 @@ struct ProcessKillerApp {
     window_size: Option<(f32, f32)>,
     // 对话框状态
     show_close_dialog: bool,
+    // sysinfo实例，用于持续跟踪系统状态
+    sys: System,
 }
 
 impl Default for ProcessKillerApp {
     fn default() -> Self {
+        // 初始化sysinfo实例
+        let mut sys = System::new_all();
+        // 首次刷新，获取初始数据
+        sys.refresh_all();
+        // 等待MINIMUM_CPU_UPDATE_INTERVAL，因为CPU使用率基于时间差计算
+        std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL);
+        
         let mut app = Self {
             processes: Vec::new(),
             new_process: String::new(),
@@ -214,6 +221,8 @@ impl Default for ProcessKillerApp {
             window_size: None,
             // 对话框状态初始化
             show_close_dialog: false,
+            // 初始化sysinfo实例
+            sys,
         };
         // 应用启动时自动加载配置文件
         app.load_config_file();
@@ -258,102 +267,68 @@ impl ProcessKillerApp {
         }
     }
     
-    // 更新系统进程列表
-    fn update_system_processes(&mut self) {
-        self.system_processes = self.get_system_processes();
-    }
-    
-    // 获取系统进程列表
+  // 获取系统进程列表
     fn get_system_processes(&self) -> Vec<SystemProcess> {
         let mut processes = Vec::new();
         
-        // 创建进程快照
-        let h_snapshot = unsafe {
-            CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        };
+        // 获取CPU核心数量，用于将CPU使用率转换为0-100%的范围
+        let cpu_count = self.sys.cpus().len() as f32;
         
-        if h_snapshot == INVALID_HANDLE_VALUE {
-            return processes;
-        }
-        
-        // 设置PROCESSENTRY32结构体大小
-        let mut pe: PROCESSENTRY32W = unsafe {
-            std::mem::zeroed()
-        };
-        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
-        
-        // 枚举第一个进程
-        if unsafe { Process32FirstW(h_snapshot, &mut pe) } == TRUE {
-            loop {
-                // 获取进程名称
-                let process_name = unsafe {
-                    let len = (0..).take_while(|&i| pe.szExeFile[i] != 0).count();
-                    WideString::from_ptr(pe.szExeFile.as_ptr(), len)
-                };
-                
-                let name = process_name.to_string_lossy().to_string();
-                let pid = pe.th32ProcessID;
-                
-                // 尝试获取进程内存信息
-                let memory = self.get_process_memory(pid);
-                
-                processes.push(SystemProcess {
-                    name,
-                    pid,
-                    memory,
-                });
-                
-                // 枚举下一个进程
-                if unsafe { Process32NextW(h_snapshot, &mut pe) } != TRUE {
-                    break;
-                }
-            }
-        }
-        
-        // 关闭快照句柄
-        unsafe {
-            CloseHandle(h_snapshot);
+        // 遍历所有进程，获取信息
+        for (pid, proc) in self.sys.processes() {
+            let name = proc.name().to_string_lossy().to_string();
+            let pid = pid.as_u32() as u32;
+            let memory = proc.memory(); // 获取内存使用量（字节）
+            let cpu_usage = proc.cpu_usage() / cpu_count; // 获取CPU使用率并转换为0-100%范围
+            
+            processes.push(SystemProcess {
+                name,
+                pid,
+                memory,
+                cpu_usage,
+            });
         }
         
         processes
     }
     
-    // 获取进程内存占用
-    fn get_process_memory(&self, pid: u32) -> u64 {
-        unsafe {
-            // 打开进程，获取PROCESS_QUERY_LIMITED_INFORMATION权限
-            let h_process = OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION,
-                FALSE,
+    // 更新系统进程列表
+    fn update_system_processes(&mut self) {
+        let mut processes = Vec::new();
+        
+        // 刷新系统进程信息，包括CPU使用率
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cpu()
+        );
+        
+        // 获取CPU核心数量，用于将CPU使用率转换为0-100%的范围
+        let cpu_count = self.sys.cpus().len() as f32;
+        
+        // 遍历所有进程，获取信息
+        for (pid, proc) in self.sys.processes() {
+            let name = proc.name().to_string_lossy().to_string();
+            let pid = pid.as_u32() as u32;
+            let memory = proc.memory(); // 获取内存使用量（字节）
+            let cpu_usage = proc.cpu_usage() / cpu_count; // 获取CPU使用率并转换为0-100%范围
+            
+            processes.push(SystemProcess {
+                name,
                 pid,
-            );
-            
-            if h_process.is_null() {
-                return 0;
-            }
-            
-            // 创建PROCESS_MEMORY_COUNTERS_EX结构体
-            let mut mem_counters: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
-            mem_counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as DWORD;
-            
-            // 获取进程内存信息
-            let success = GetProcessMemoryInfo(
-                h_process,
-                &mut mem_counters as *mut _ as *mut PROCESS_MEMORY_COUNTERS,
-                mem_counters.cb,
-            );
-            
-            // 关闭进程句柄
-            CloseHandle(h_process);
-            
-            if success == TRUE {
-                // 返回工作集大小（以字节为单位）
-                mem_counters.WorkingSetSize as u64
-            } else {
-                0
-            }
+                memory,
+                cpu_usage,
+            });
         }
+        
+        // 按CPU使用率降序排序，CPU占用最高的进程排在前面
+        processes.sort_by(|a, b| b.cpu_usage.partial_cmp(&a.cpu_usage).unwrap_or(std::cmp::Ordering::Equal));
+        
+        // 更新系统进程列表
+        self.system_processes = processes;
     }
+    
+
     
     // 获取应用窗口句柄
     fn get_window_handle(&self) -> HWND {
@@ -523,7 +498,8 @@ fn update(app: &mut ProcessKillerApp, message: Message) {
 
 // 独立的view函数
 fn view(app: &ProcessKillerApp) -> Element<'_, Message> {
-    let mut content = column![];
+    let mut content = column![]
+        .spacing(15);
 
     // 标题
     content = content.push(
@@ -552,6 +528,8 @@ fn view(app: &ProcessKillerApp) -> Element<'_, Message> {
                 .on_press(Message::ToggleCloseDialog)
         ]
         .spacing(15)
+        .align_y(iced::Alignment::Center)
+        .width(iced::Length::Fill)
     );
 
     // 已配置进程列表标题
@@ -572,20 +550,23 @@ fn view(app: &ProcessKillerApp) -> Element<'_, Message> {
         for (index, process) in app.processes.iter().enumerate() {
             content = content.push(
                 row![
-                    text(&process.name).size(14).font(SYSTEM_FONT).width(200),
+                    text(&process.name).size(14).font(SYSTEM_FONT).width(iced::Length::FillPortion(3)),
                     text(format!("自动检测: {}", if process.auto_detect { "是" } else { "否" }))
                         .size(14)
                         .font(SYSTEM_FONT)
-                        .width(100),
+                        .width(iced::Length::FillPortion(2)),
                     button(text(if process.auto_detect { "关闭自动检测" } else { "开启自动检测" })
                         .font(SYSTEM_FONT)
                         .size(12))
                         .on_press(Message::ToggleAutoDetect(index))
-                        .width(120),
+                        .width(iced::Length::FillPortion(2)),
                     button(text("删除").font(SYSTEM_FONT).size(12))
                         .on_press(Message::RemoveProcess(index))
+                        .width(iced::Length::FillPortion(1))
                 ]
-                .spacing(10),
+                .spacing(10)
+                .align_y(iced::Alignment::Center)
+                .width(iced::Length::Fill)
             );
         }
     }
@@ -601,20 +582,23 @@ fn view(app: &ProcessKillerApp) -> Element<'_, Message> {
             text_input("输入进程名", &app.new_process)
                 .on_input(Message::NewProcessChanged)
                 .size(14)
-                .width(200),
+                .width(iced::Length::FillPortion(3)),
             text(if app.new_process_auto_detect { "自动检测: 开启" } else { "自动检测: 关闭" })
                 .size(14)
                 .font(SYSTEM_FONT)
-                .width(120),
+                .width(iced::Length::FillPortion(2)),
             button(text(if app.new_process_auto_detect { "关闭自动检测" } else { "开启自动检测" })
                 .font(SYSTEM_FONT)
                 .size(12))
                 .on_press(Message::ToggleNewProcessAutoDetect)
-                .width(120),
+                .width(iced::Length::FillPortion(2)),
             button(text("添加").font(SYSTEM_FONT))
                 .on_press(Message::AddProcess)
+                .width(iced::Length::FillPortion(1))
         ]
-        .spacing(10),
+        .spacing(10)
+        .align_y(iced::Alignment::Center)
+        .width(iced::Length::Fill)
     );
 
     // 系统进程列表标题
@@ -634,23 +618,31 @@ fn view(app: &ProcessKillerApp) -> Element<'_, Message> {
     
     for (index, process) in app.system_processes.iter().enumerate() {
         let process_item = row![
-            text(&process.name).size(14).font(SYSTEM_FONT).width(250),
-            text(format!("PID: {}", process.pid)).size(14).font(SYSTEM_FONT).width(100),
-            text(format!("内存: {} KB", process.memory / 1024)).size(14).font(SYSTEM_FONT).width(150),
+            text(&process.name).size(14).font(SYSTEM_FONT).width(iced::Length::FillPortion(3)),
+            text(format!("PID: {}", process.pid)).size(14).font(SYSTEM_FONT).width(iced::Length::FillPortion(2)),
+            text(format!("内存: {} KB", process.memory / 1024)).size(14).font(SYSTEM_FONT).width(iced::Length::FillPortion(2)),
+            text(format!("CPU: {:.1}%", process.cpu_usage)).size(14).font(SYSTEM_FONT).width(iced::Length::FillPortion(2)),
             button(text("添加").font(SYSTEM_FONT).size(12))
                 .on_press(Message::AddSystemProcess(index))
+                .width(iced::Length::FillPortion(1))
         ]
-        .spacing(10);
+        .spacing(10)
+        .align_y(iced::Alignment::Center)
+        .width(iced::Length::Fill);
         
         processes_column = processes_column.push(process_item);
     }
     
     let system_process_list = scrollable(processes_column)
-        .height(350);
+        .height(350)
+        .width(iced::Length::Fill);
     content = content.push(system_process_list);
 
-    // 主内容
-    let main_content = content.spacing(15).padding(25);
+    // 主内容容器
+    let main_content = container(content)
+        .padding(25)
+        .width(iced::Length::Fill)
+        .max_width(1000);
 
     // 如果需要显示关闭确认对话框
     if app.show_close_dialog {
@@ -683,7 +675,7 @@ fn view(app: &ProcessKillerApp) -> Element<'_, Message> {
             .align_x(iced::Alignment::Center);
 
         // 返回带对话框的内容
-        iced::widget::container(dialog)
+        container(dialog)
             .width(iced::Length::Fixed(300.0))
             .height(iced::Length::Fixed(150.0))
             .into()
@@ -695,7 +687,18 @@ fn view(app: &ProcessKillerApp) -> Element<'_, Message> {
 
 // 订阅函数，用于实现定时器
 fn subscription(_app: &ProcessKillerApp) -> Subscription<Message> {
-    Subscription::none()
+    // 使用iced的内置定时器功能
+    use iced::futures::stream::unfold;
+    use std::time::Duration;
+    
+    Subscription::run(move || {
+        unfold((), |_| async move {
+            // 使用std::thread::sleep实现简单的定时器
+            // 注意：在实际应用中，这不是最佳做法，但对于这个简单案例是可行的
+            std::thread::sleep(Duration::from_secs(2));
+            Some((Message::TimerTick, ()))
+        })
+    })
 }
 
 // 自动检测线程函数
